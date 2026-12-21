@@ -8,7 +8,9 @@
 #include "GlobalNamespace/LevelCompletionResults.hpp"
 #include "GlobalNamespace/MultiplayerScoreDiffText.hpp"
 #include "GlobalNamespace/MultiplayerConnectedPlayerSongTimeSyncController.hpp"
+#include "GlobalNamespace/MultiplayerDuelScoreManager.hpp"
 #include "GlobalNamespace/MultiplayerLocalActiveClient.hpp"
+#include "GlobalNamespace/MultiplayerScoreItem.hpp"
 #include "GlobalNamespace/MultiplayerScoreProvider.hpp"
 #include "GlobalNamespace/MultiplayerScoreRingItem.hpp"
 #include "GlobalNamespace/MultiplayerScoreRingManager.hpp"
@@ -27,12 +29,17 @@
 #include "TMPro/TextMeshPro.hpp"
 #include "TMPro/TextMeshProUGUI.hpp"
 
+#include "UnityEngine/Resources.hpp"
 #include "UnityEngine/SpriteRenderer.hpp"
+#include "UnityEngine/Time.hpp"
 
 #include "Utils/ScoreUtils.hpp"
 #include "Utils/MapUtils.hpp"
 #include "main.hpp"
+#include <algorithm>
+#include <string>
 #include <type_traits>
+#include <unordered_map>
 
 using namespace GlobalNamespace;
 using namespace ScorePercentage::Utils;
@@ -41,9 +48,12 @@ using namespace UnityEngine;
 
 bool isMapDataValid = false;
 std::string nitoID = "QXzRo+cwkPArBeq+0i4yxw";
-std::pair<int, int> myIndexScore;
-AudioTimeSyncController* myTimeController;
-std::map<StringW, std::pair<std::pair<int, int>, MultiplayerConnectedPlayerSongTimeSyncController*>> playerInfos;
+std::pair<int, int> myIndexScore = {0, 0};
+SafePtrUnity<AudioTimeSyncController> localTimeController;
+std::unordered_map<std::string, SafePtrUnity<MultiplayerConnectedPlayerSongTimeSyncController>> playerTimeControllers;
+std::string lastDuelScoreText;
+float nextPlayerControllerSearchTime = 0.0f;
+float ringUpdateTimer = 0.0f;
 float modifierMultiplier;
 std::vector<std::pair<int, float>> scoreValues;
 
@@ -80,6 +90,73 @@ void CreateScoreTimeValues(IReadonlyBeatmapData* data){
         }
         getLogger().info("Last Index: {}\nMax Score: {}", scoreValues.back().first, maxScore);
     }
+
+int getMaxScoreAtTime(float songTime){
+    if (scoreValues.empty()) return 0;
+    auto it = std::lower_bound(scoreValues.begin(), scoreValues.end(), songTime,
+        [](const std::pair<int, float>& entry, float time) { return entry.second < time; });
+    if (it == scoreValues.begin()) return 0;
+    --it;
+    return it->first;
+}
+
+AudioTimeSyncController* getLocalTimeController(){
+    if (localTimeController) return localTimeController.ptr();
+    auto* controller = Resources::FindObjectsOfTypeAll<AudioTimeSyncController*>().front_or_default();
+    if (controller) localTimeController = controller;
+    return controller;
+}
+
+MultiplayerConnectedPlayerSongTimeSyncController* getPlayerTimeController(StringW userId){
+    std::string key = userId;
+    auto it = playerTimeControllers.find(key);
+    if (it != playerTimeControllers.end()){
+        if (it->second) return it->second.ptr();
+        playerTimeControllers.erase(it);
+    }
+    float now = Time::get_unscaledTime();
+    if (now < nextPlayerControllerSearchTime) return nullptr;
+    nextPlayerControllerSearchTime = now + 1.0f;
+    auto controllers = Resources::FindObjectsOfTypeAll<MultiplayerConnectedPlayerSongTimeSyncController*>();
+    for (auto* controller : controllers){
+        if (!controller) continue;
+        auto* connectedPlayer = controller->_connectedPlayer;
+        if (!connectedPlayer) continue;
+        std::string connectedUserId = connectedPlayer->get_userId();
+        if (connectedUserId == key){
+            playerTimeControllers[key] = controller;
+            return controller;
+        }
+    }
+    return nullptr;
+}
+
+bool getSongTimeForPlayer(StringW userId, float& songTime){
+    auto* playerController = getPlayerTimeController(userId);
+    if (playerController){
+        songTime = playerController->get_songTime();
+        return true;
+    }
+    auto* localController = getLocalTimeController();
+    if (localController){
+        songTime = localController->get_songTime();
+        return true;
+    }
+    return false;
+}
+
+void setScoreDiffPercentageFormat(MultiplayerScoreDiffText* self, bool enabled){
+    if (!self->_onPlatformText) return;
+    auto* text = self->_onPlatformText.unsafePtr();
+    if (text->get_enableWordWrapping() == !enabled) return;
+    text->set_richText(enabled);
+    text->set_enableWordWrapping(!enabled);
+    if (!self->_backgroundSpriteRenderer) return;
+    auto* transform = (RectTransform*)self->_backgroundSpriteRenderer->get_transform().ptr();
+    auto scale = transform->get_localScale();
+    scale.x *= enabled ? 2.0f : 0.5f;
+    transform->set_localScale(scale);
+}
 
 void toggleMultiResultsTableFormat(bool value, ResultsTableCell* cell){
     cell->_rankText->set_enableWordWrapping(!value);
@@ -123,84 +200,128 @@ MAKE_HOOK_MATCH(Results_SetData, &ResultsTableCell::SetData, void, ResultsTableC
     }
 }
 
-MAKE_HOOK_MATCH(ScoreRingManager_UpdateScoreText, &MultiplayerScoreRingManager::UpdateScore, void, MultiplayerScoreRingManager* self, IConnectedPlayer* playerToUpdate){
-    if (GET_VALUE(multiLivePercentages)){
-        MultiplayerScoreProvider::RankedPlayer* player;
-        auto* scoreRingItem = self->GetScoreRingItem(playerToUpdate->get_userId()).ptr();
-        bool flag = self->_scoreProvider->TryGetScore(playerToUpdate->get_userId(), player);
-        if (!flag || player->get_isFailed()){
-            scoreRingItem->SetScore("X"); return;
-        }
-        if (scoreValues.empty()){
-            scoreRingItem->SetScore("0 (0.00%)"); return;
-        }
-        auto x = playerInfos.find(playerToUpdate->get_userId());
-        float currentSongTime;
-        std::pair<int, int>* indexScore;
-        if (x != playerInfos.end()){
-            currentSongTime = x->second.second->get_songTime();
-            indexScore = &x->second.first;
-        }
-        else if (playerToUpdate->get_isMe()){
-            currentSongTime = myTimeController->_songTime;
-            indexScore = &myIndexScore;
-        }
-        else return;
-        for (int i = indexScore->first; i<scoreValues.size(); i++){
-            float nextNoteTimeValue = scoreValues[i].second;
-            float maxScoreAtNextNote = scoreValues[i].first;
-            if (nextNoteTimeValue < currentSongTime) indexScore->second = maxScoreAtNextNote;
-            else {
-                indexScore->first = i; break;
-            }
-        }
-        int userScore = player->get_score();
-        std::string userPercentage = Round(CalculatePercentage(indexScore->second, userScore), 2);
-        scoreRingItem->SetScore(std::to_string(userScore) + " (" + userPercentage + "%)");
+bool setScoreItemTextIfChanged(MultiplayerScoreItem* item, const std::string& scoreText){
+    if (!item) return false;
+    if (item->_scoreText && std::string(item->_scoreText->get_text()) == scoreText) return true;
+    item->SetScore(scoreText);
+    return true;
+}
+
+bool updateScoreRingForPlayer(MultiplayerScoreRingManager* self, IConnectedPlayer* playerToUpdate){
+    if (!self || !playerToUpdate) return false;
+    auto scoreRingItemW = self->GetScoreRingItem(playerToUpdate->get_userId());
+    if (!scoreRingItemW) return false;
+    auto* scoreRingItem = scoreRingItemW.unsafePtr();
+    MultiplayerScoreProvider::RankedPlayer* player = nullptr;
+    bool flag = self->_scoreProvider && self->_scoreProvider->TryGetScore(playerToUpdate->get_userId(), player);
+    if (!flag || !player) return false;
+    if (player->get_isFailed()){
+        setScoreItemTextIfChanged(scoreRingItem, "X");
+        return true;
     }
-    else ScoreRingManager_UpdateScoreText(self, playerToUpdate);
+    float currentSongTime = 0.0f;
+    if (!scoreValues.empty() && !getSongTimeForPlayer(playerToUpdate->get_userId(), currentSongTime)){
+        return false;
+    }
+    int maxPossibleScore = getMaxScoreAtTime(currentSongTime);
+    if (playerToUpdate->get_isMe()) myIndexScore.second = maxPossibleScore;
+    int userScore = player->get_score();
+    std::string userPercentage = Round(CalculatePercentage(maxPossibleScore, userScore), 2);
+    std::string scoreText = std::to_string(userScore) + " (" + userPercentage + "%)";
+    setScoreItemTextIfChanged(scoreRingItem, scoreText);
+    return true;
+}
+
+MAKE_HOOK_MATCH(ScoreRingManager_UpdateScoreText, &MultiplayerScoreRingManager::UpdateScore, void, MultiplayerScoreRingManager* self, IConnectedPlayer* playerToUpdate){
+    if (!GET_VALUE(multiLivePercentages)){
+        ScoreRingManager_UpdateScoreText(self, playerToUpdate);
+        return;
+    }
+    if (!updateScoreRingForPlayer(self, playerToUpdate)){
+        ScoreRingManager_UpdateScoreText(self, playerToUpdate);
+    }
+}
+
+MAKE_HOOK_MATCH(ScoreRingManager_Update, &MultiplayerScoreRingManager::Update, void, MultiplayerScoreRingManager* self){
+    ScoreRingManager_Update(self);
+    if (!GET_VALUE(multiLivePercentages) || !self || !self->_allActivePlayers) return;
+    ringUpdateTimer += Time::get_unscaledDeltaTime();
+    if (ringUpdateTimer < 0.1f) return;
+    ringUpdateTimer = 0.0f;
+    ListW<IConnectedPlayer*> players(self->_allActivePlayers);
+    for (auto* player : players){
+        updateScoreRingForPlayer(self, player);
+    }
+}
+
+void updateDuelScoreItem(MultiplayerDuelScoreManager* self){
+    if (!GET_VALUE(multiLivePercentages) || !self) return;
+    auto* scoreItem = self->_scoreItem.unsafePtr();
+    if (!scoreItem) return;
+    auto* opponent = self->_opponentPlayer;
+    if (!opponent || !self->_scoreProvider) return;
+    StringW userId = opponent->get_userId();
+    MultiplayerScoreProvider::RankedPlayer* player = nullptr;
+    if (!self->_scoreProvider->TryGetScore(userId, player) || !player || player->get_isFailed()) return;
+    float currentSongTime = 0.0f;
+    if (!scoreValues.empty() && !getSongTimeForPlayer(userId, currentSongTime)) return;
+    int maxPossibleScore = getMaxScoreAtTime(currentSongTime);
+    int userScore = player->get_score();
+    std::string userPercentage = Round(CalculatePercentage(maxPossibleScore, userScore), 2);
+    std::string scoreText = std::to_string(userScore) + " (" + userPercentage + "%)";
+    if (scoreText != lastDuelScoreText){
+        lastDuelScoreText = scoreText;
+        getLogger().info("Duel opponent score: {}", scoreText);
+    }
+    setScoreItemTextIfChanged(scoreItem, scoreText);
+}
+
+MAKE_HOOK_MATCH(DuelScoreManager_UpdateScoreAndName, &MultiplayerDuelScoreManager::UpdateScoreAndName, void, MultiplayerDuelScoreManager* self){
+    DuelScoreManager_UpdateScoreAndName(self);
+    updateDuelScoreItem(self);
 }
 
 MAKE_HOOK_MATCH(ScoreDiff_UpdateText, &MultiplayerScoreDiffText::AnimateScoreDiff, void, MultiplayerScoreDiffText* self, int scoreDiff){
     ScoreDiff_UpdateText(self, scoreDiff);
-    if (myTimeController != nullptr && GET_VALUE(multiPercentageDifference)){
-        if(self->_onPlatformText->get_enableWordWrapping()){
-            self->_onPlatformText->set_richText(true);
-            self->_onPlatformText->set_enableWordWrapping(false);
-            auto* transform = (RectTransform*)(self->_backgroundSpriteRenderer->get_transform().ptr());
-            transform->set_localScale({transform->get_localScale().x *2.0f, transform->get_localScale().y, 0.0f});
-        }
+    if (!self || !self->_onPlatformText) return;
+    bool showPercentage = GET_VALUE(multiPercentageDifference);
+    AudioTimeSyncController* localController = showPercentage ? getLocalTimeController() : nullptr;
+    if (localController){
+        setScoreDiffPercentageFormat(self, true);
+        float currentSongTime = localController->get_songTime();
+        int maxPossibleScore = getMaxScoreAtTime(currentSongTime);
+        myIndexScore.second = maxPossibleScore;
         std::string baseText = self->_onPlatformText->get_text();
-        int maxPossibleScore = myIndexScore.second;
         std::string posneg = (scoreDiff >= 0) ? "+" : "";
         std::string percentageText = " (" + posneg + Round(CalculatePercentage(maxPossibleScore, scoreDiff), 2) + "%)";
         self->_onPlatformText->set_text(baseText + percentageText);
     }
-    else if (!GET_VALUE(multiPercentageDifference)){
-        if(!self->_onPlatformText->get_enableWordWrapping()){
-            self->_onPlatformText->set_richText(false);
-            self->_onPlatformText->set_enableWordWrapping(true);
-            auto* transform = (RectTransform*)(self->_backgroundSpriteRenderer->get_transform().ptr());
-            transform->set_localScale({transform->get_localScale().x /2.0f, transform->get_localScale().y, 0.0f});
-        }
+    else{
+        setScoreDiffPercentageFormat(self, false);
     }
 }
 
 MAKE_HOOK_MATCH(Local_Start, &MultiplayerLocalActiveClient::Start, void, MultiplayerLocalActiveClient* self){
     Local_Start(self);
-    myTimeController = self->_audioTimeSyncController;
+    localTimeController = self->_audioTimeSyncController;
     myIndexScore = {0, 0};
 }
 
 MAKE_HOOK_MATCH(ConnectedPlayer_Start, &MultiplayerConnectedPlayerSongTimeSyncController::StartSong, void, MultiplayerConnectedPlayerSongTimeSyncController* self, int64_t songStartSyncTime){
     ConnectedPlayer_Start(self, songStartSyncTime);
-    playerInfos[self->_connectedPlayer->get_userId()] = {{0, 0}, self};
+    auto* connectedPlayer = self->_connectedPlayer;
+    if (!connectedPlayer) return;
+    std::string userId = connectedPlayer->get_userId();
+    playerTimeControllers[userId] = self;
 }
 
 MAKE_HOOK_MATCH(BeatmapData_Init, &BeatmapCallbacksController::_ctor, void, BeatmapCallbacksController* self, BeatmapCallbacksController::InitData* initData)
 {
     BeatmapData_Init(self, initData);
-    playerInfos.clear();
+    playerTimeControllers.clear();
+    lastDuelScoreText.clear();
+    nextPlayerControllerSearchTime = 0.0f;
+    ringUpdateTimer = 0.0f;
     CreateScoreTimeValues(initData->beatmapData);
     if (!isMapDataValid) return;
     isMapDataValid = false;
@@ -211,6 +332,8 @@ void ScorePercentage::MultiplayerHooks::InstallHooks(){
     INSTALL_HOOK(getLogger(), Local_Start);
     INSTALL_HOOK(getLogger(), ConnectedPlayer_Start);
     INSTALL_HOOK(getLogger(), ScoreRingManager_UpdateScoreText);
+    INSTALL_HOOK(getLogger(), ScoreRingManager_Update);
+    INSTALL_HOOK(getLogger(), DuelScoreManager_UpdateScoreAndName);
     INSTALL_HOOK(getLogger(), ScoreDiff_UpdateText);
     INSTALL_HOOK(getLogger(), Results_SetData);
     INSTALL_HOOK(getLogger(), BeatmapData_Init);
